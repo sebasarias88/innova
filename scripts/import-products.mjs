@@ -11,7 +11,9 @@
  * Photos come already optimized from scripts/import/images (WebP ≤150 KB + .thumb.webp).
  * Safe to run twice: products whose slug already exists are skipped.
  * Manifest items with "existing": true only add photos to a product that is
- * already in the store (and only if it has no photos yet).
+ * already in the store (and only if it has no photos yet). With "replace": true
+ * its current photos (and thumbnails) are deleted and replaced by the new ones
+ * — that one runs every time you use --apply.
  */
 import { readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -85,13 +87,24 @@ async function importProducts() {
         console.log(`  ✖ ${item.slug}: no existe en la tienda`);
         continue;
       }
-      if (existing.product_images?.[0]?.count > 0) {
+      const current = existing.product_images?.[0]?.count ?? 0;
+      if (current > 0 && !item.replace) {
         console.log(`  · ${existing.name}: ya tiene fotos, se omite`);
         continue;
       }
-      console.log(`  + ${existing.name} · ${item.images.length} foto(s)`);
+      console.log(`  ${item.replace && current ? "↻ REEMPLAZA" : "+"} ${existing.name} · ${item.images.length} foto(s)${item.replace && current ? ` (quita ${current} actual(es))` : ""}`);
       if (!APPLY) continue;
       productId = existing.id;
+      if (item.replace && current) {
+        const { data: old } = await db.from("product_images").select("id, path").eq("product_id", productId);
+        const { error: delError } = await db.from("product_images").delete().eq("product_id", productId);
+        if (delError) {
+          console.log(`    ✖ no se pudieron quitar las fotos actuales: ${delError.message}`);
+          continue;
+        }
+        const files = (old ?? []).flatMap((i) => [i.path, thumbOf(i.path)]);
+        if (files.length) await db.storage.from(BUCKET).remove(files);
+      }
     } else {
       const cat = categoryId.get(item.category);
       if (!cat) {
