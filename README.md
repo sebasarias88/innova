@@ -10,8 +10,8 @@ Demo visual del sitio de **INNOVA Seguridad y Sistemas** (Armenia, Quindío).
 
 ## Correr en local
 ```bash
-npm install
-npm run dev
+pnpm install
+pnpm dev
 # http://localhost:3000
 ```
 
