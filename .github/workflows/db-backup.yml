@@ -1,0 +1,75 @@
+# Weekly encrypted backup of the Supabase database into a separate private repo.
+# Supabase Free has no downloadable backups, so this is the only copy outside Supabase.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   SUPABASE_DB_URL     Session pooler connection string (IPv4), with the database password
+#   BACKUP_PASSPHRASE   Long random passphrase; without it the dumps cannot be opened
+#   BACKUP_REPO         owner/name of the private backup repo (e.g. sebasarias88/innova-db-backups)
+#   BACKUP_REPO_TOKEN   Fine-grained token: Contents read/write on BACKUP_REPO only
+# Restore steps: docs/BACKUPS.md
+name: Weekly database backup
+
+on:
+  schedule:
+    - cron: "17 8 * * 1" # Mondays 03:17 Colombia time
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install PostgreSQL 17 client (same major version as Supabase)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+
+      - name: Dump and encrypt
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$DB_URL" && test -n "$PASSPHRASE"
+          stamp="$(TZ=America/Bogota date +%Y-%m-%d)"
+          mkdir -p out
+          # App data + admin users/MFA + image metadata. Image files live in Storage (or R2) and are not included.
+          /usr/lib/postgresql/17/bin/pg_dump "$DB_URL" \
+            --format=custom --compress=9 --no-owner --no-privileges \
+            --schema=public --schema=private --schema=auth --schema=storage \
+            --file="out/innova-$stamp.dump"
+          size=$(stat -c %s "out/innova-$stamp.dump")
+          test "$size" -gt 10000 # a tiny file means the dump failed
+          # Symmetric AES-256; the passphrase goes through stdin, never the command line.
+          printf '%s' "$PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 --output "out/innova-$stamp.dump.gpg" "out/innova-$stamp.dump"
+          rm "out/innova-$stamp.dump"
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "Backup innova-$stamp.dump.gpg ($size bytes before encryption)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push to the private backup repo (keeps the last 26 weeks)
+        env:
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+          TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/${BACKUP_REPO}.git" backups
+          mkdir -p backups/dumps
+          cp out/*.gpg backups/dumps/
+          cd backups
+          ls -1 dumps/*.gpg | sort | head -n -26 | xargs -r git rm -q
+          git config user.name "innova-backup-bot"
+          git config user.email "innova-backup-bot@users.noreply.github.com"
+          git add dumps
+          git commit -q -m "Backup ${STAMP}"
+          git push -q
